@@ -875,7 +875,8 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     out_packet.Append(event->packet->data, event->packet->dataLength);
     const enet_uint32 flags = (event->packet->flags & ENET_PACKET_FLAG_RELIABLE) != 0
                                   ? ENET_PACKET_FLAG_RELIABLE
-                                  : ENET_PACKET_FLAG_UNSEQUENCED;
+                                  : ENET_PACKET_FLAG_UNSEQUENCED |
+                                        ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT;
     ENetPacket* enet_packet =
         enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(), flags);
 

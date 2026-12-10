@@ -354,7 +354,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 }
                 ENetPacket* enetPacket = enet_packet_create(
                     queued.bytes.GetData(), queued.bytes.GetDataSize(),
-                    queued.reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+                    queued.reliable ? ENET_PACKET_FLAG_RELIABLE
+                                    : ENET_PACKET_FLAG_UNSEQUENCED |
+                                          ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
                 enet_peer_send(server, 0, enetPacket);
                 ++link_sent;
                 link_sent_unreliable += queued.reliable ? 0 : 1;
