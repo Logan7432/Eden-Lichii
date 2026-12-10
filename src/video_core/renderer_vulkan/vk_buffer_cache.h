@@ -5,12 +5,15 @@
 
 #pragma once
 
+#include <deque>
 #include <limits>
+#include <source_location>
 
 #include <boost/container/small_vector.hpp>
 
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
+#include "video_core/buffer_cache/texel_view_cache.h"
 #include "video_core/buffer_cache/usage_tracker.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu_split.h"
@@ -39,8 +42,17 @@ public:
     explicit Buffer(BufferCacheRuntime&, VideoCommon::NullBufferParams null_params);
     explicit Buffer(BufferCacheRuntime& runtime, VAddr cpu_addr_, u64 size_bytes_,
                     bool sparse_compatible_);
+    ~Buffer() noexcept;
+    Buffer(Buffer&& other) noexcept;
+    Buffer& operator=(Buffer&& other) noexcept;
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
 
-    [[nodiscard]] VkBufferView View(VkDeviceSize offset, VkDeviceSize size, VkFormat format);
+    /// A texel buffer view a binding will use, with the stamp it refreshes where its binding is
+    /// recorded, since a tick can complete in between.
+    using TexelView = VideoCommon::TexelViewCache<vk::BufferView>::BoundView;
+
+    [[nodiscard]] TexelView View(VkDeviceSize offset, VkDeviceSize size, VkFormat format);
 
     [[nodiscard]] VkBuffer Handle() const noexcept {
         return *buffer;
@@ -64,17 +76,37 @@ public:
     }
 
     [[nodiscard]] bool IsRegionUsed(u64 offset, u64 size) const noexcept {
+        return tracker.IsUsed(offset, size) ||
+               (prev_usage_tick != 0 && prev_tracker.IsUsed(offset, size));
+    }
+
+    [[nodiscard]] bool IsCurrRegionUsed(u64 offset, u64 size) const noexcept {
         return tracker.IsUsed(offset, size);
+    }
+
+    [[nodiscard]] bool IsPrevRegionUsed(u64 offset, u64 size) const noexcept {
+        return prev_usage_tick != 0 && prev_tracker.IsUsed(offset, size);
     }
 
     void MarkUsage(u64 offset, u64 size) noexcept;
 
-    void ResetUsageTracking() noexcept {
-        tracker.Reset();
+    void ResetUsageTracking() noexcept;
+
+    void ResetPrevUsageTracking() noexcept {
+        prev_tracker.Reset();
+        prev_usage_tick = 0;
+    }
+
+    [[nodiscard]] bool HasUsageTracking() const noexcept {
+        return has_usage_tracking;
     }
 
     [[nodiscard]] u64 LastUsageTick() const noexcept {
         return last_usage_tick;
+    }
+
+    [[nodiscard]] u64 PrevUsageTick() const noexcept {
+        return prev_usage_tick;
     }
 
     [[nodiscard]] std::span<const u8> Mapped() const noexcept {
@@ -86,22 +118,23 @@ public:
     }
 
 private:
-    struct BufferView {
-        VkDeviceSize offset;
-        VkDeviceSize size;
-        VkFormat format;
-        vk::BufferView handle;
-    };
+    friend BufferCacheRuntime;
 
     const Device* device{};
+    BufferCacheRuntime* runtime{};
     const BufferArena* arena{};
     vk::Buffer buffer;
-    std::vector<BufferView> views;
+    VideoCommon::TexelViewCache<vk::BufferView> views;
     VideoCommon::UsageTracker tracker;
+    VideoCommon::UsageTracker prev_tracker;
     VkDeviceAddress device_address{};
     u64 last_usage_tick{};
+    u64 prev_usage_tick{};
+    Buffer* usage_prev{};
+    Buffer* usage_next{};
     bool is_null{};
     bool sparse_compatible{};
+    bool has_usage_tracking{};
 };
 
 class QuadArrayIndexBuffer;
@@ -119,11 +152,16 @@ public:
                                 GuestDescriptorQueue& guest_descriptor_queue,
                                 ComputePassDescriptorQueue& compute_pass_descriptor_queue,
                                 DescriptorPool& descriptor_pool);
+    ~BufferCacheRuntime() noexcept;
 
     void TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept;
 
     /// Returns the mask of bindings whose repacked state changed.
     u32 SetVertexRepackLayout(const Tegra::Engines::Maxwell3D::Regs& regs, bool dynamic_input);
+
+    [[nodiscard]] bool HasVertexRepackPass() const noexcept {
+        return vertex_repack_pass != nullptr;
+    }
 
     bool IsVertexRepacked(u32 binding) const {
         return (vertex_repack_mask & (1U << binding)) != 0;
@@ -141,6 +179,11 @@ public:
 
     [[nodiscard]] BufferArena& Arena() noexcept {
         return arena;
+    }
+
+    /// Retires a swept texel buffer view for delayed destruction.
+    void RetireTexelView(vk::BufferView&& view) {
+        retired_texel_views.Push(std::move(view));
     }
 
     /// The back collects buffer commands for GPURender to play (EDEN_NX2_RENDER_UNLEND).
@@ -167,6 +210,11 @@ public:
 
     /// FinishForHostRead without the wait: submits, and returns the tick to wait for.
     u64 SubmitForHostRead();
+    /// SubmitForHostRead for GPURender unlent read downloads: RecordListPageCopiesDirect already
+    /// switched outside render pass and emitted the host-read barrier without touching BufferArena.
+    u64 SubmitUnlentHostRead();
+    /// Deferred variant of SubmitUnlentHostRead for speculative early downloads (Scheduler::DeferFlush).
+    u64 QueueUnlentHostRead();
 
     /// SubmitForHostRead without the submission: the copies go with the GPU thread's next one, as
     /// a fence's do (Scheduler::DeferFlush). Returns the tick they go in.
@@ -199,7 +247,7 @@ public:
 
     [[nodiscard]] StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
-    bool CanReorderUpload(const Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
+    bool CanReorderUpload(Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -207,7 +255,19 @@ public:
 
     void CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                    bool can_reorder_upload = false);
+                    bool can_reorder_upload = false,
+                    std::source_location location = std::source_location::current());
+
+    [[nodiscard]] bool CanBatchListPageCopies() const noexcept;
+    /// Keeps the batch at its original position. A fully covered staging copy from the same tick
+    /// can be superseded while both records still belong to the recording thread's chunk.
+    void CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
+                           std::source_location location = std::source_location::current());
+    /// GPURender: records list-page copies with pre/post copy barriers directly on the scheduler
+    /// behind an unlent compute dispatch without touching BufferArena::queued or its clock.
+    void RecordListPageCopiesDirect(
+        std::span<const VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
+        std::source_location location = std::source_location::current());
 
     void PostCopyBarrier();
 
@@ -217,6 +277,9 @@ public:
                          u32 base_vertex, VkBuffer buffer, u32 offset, u32 size);
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
+
+    [[nodiscard]] bool HasQuadIndexCapacity(PrimitiveTopology topology,
+                                            u32 required_indices) const noexcept;
 
     bool WidensUint8IndicesOnHost() const {
         return device.IsMoltenVK() && !device.IsExtIndexTypeUint8Supported();
@@ -368,8 +431,11 @@ public:
         multi_range_buffers.Invalidate(key);
     }
 
-    void OnBufferDeleted(const Buffer& buffer) {
-        multi_range_buffers.DropOwner(scheduler, buffer.Handle());
+    [[nodiscard]] bool RetireBufferIfSparseSource(Buffer& buffer);
+
+    /// Call after GPU work finishes, before the live buffer cache destroys its sources.
+    void ClearMultiRangeBuffers() {
+        multi_range_buffers.Clear();
     }
 
     void BindUniformBuffer(const Buffer& buffer, u32 offset, u32 size) {
@@ -433,6 +499,20 @@ private:
     bool static_vertex_repack{};
     QuadIndexedPass quad_index_pass;
 
+    struct RetiredSparseSource {
+        // Optional so a retirement slot can be allocated before the buffer moves
+        // into it; Buffer has no default constructor.
+        std::optional<Buffer> buffer;
+        std::optional<u64> tick{};
+    };
+    std::deque<RetiredSparseSource> retired_sparse_sources;
+
+    /// Swept texel buffer views keep their driver objects this many frame ticks before they are
+    /// destroyed, so a view a draw still reads cannot be freed by a sweep that ran a tick early.
+    static constexpr size_t TEXEL_VIEW_TICKS_TO_DESTROY = 8;
+    VideoCommon::DelayedDestructionRing<vk::BufferView, TEXEL_VIEW_TICKS_TO_DESTROY>
+        retired_texel_views;
+
     MultiRangeBufferCache multi_range_buffers;
     boost::container::small_vector<MultiRangeSource, 16> multi_range_sources;
     VkDeviceSize multi_range_total{};
@@ -441,6 +521,12 @@ private:
 
     bool limit_dynamic_storage_buffers = false;
     u32 max_dynamic_storage_buffers = (std::numeric_limits<u32>::max)();
+
+    void LinkUsageTracked(Buffer& buffer) noexcept;
+    void UnlinkUsageTracked(Buffer& buffer) noexcept;
+    void RelinkUsageTracked(Buffer& old_buffer, Buffer& new_buffer) noexcept;
+
+    Buffer* usage_tracked_head{};
 
     Nx2ListSlots nx2_list_slots{memory_allocator, scheduler, arena};
 };

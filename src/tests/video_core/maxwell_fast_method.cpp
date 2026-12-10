@@ -25,6 +25,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "shader_recompiler/exception.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dirty_flags.h"
@@ -861,6 +862,96 @@ TEST_CASE("Constant buffer data goes through the bound buffer's translation and 
     recorder.constant_data.clear();
     f.memory.FlushCaching();
     REQUIRE(recorder.constant_data == Ranges{{0x30040, 4}});
+
+    // Data memory already holds stays out of the delta once a full resolve read memory, while
+    // the page's CPU writes notify, unless the page may be GPU-written. The GPU-written bitmap is
+    // process-wide: start from none.
+    Tegra::Nx2ClearGpuWrittenPages();
+    FastDraw::g_delta = {};
+    FastDraw::NoteHandlesRead();
+    call(CbOffset, 0x40);
+    call(CbData, 5);
+    // An unwatched page: guest CPU writes to it land unseen.
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    REQUIRE(FastDraw::g_delta.device_begin[0] == 0x30040);
+    f.device_memory.UpdatePagesCachedCount(0x30000, 0x1000, 1);
+    SCOPE_EXIT {
+        f.device_memory.UpdatePagesCachedCount(0x30000, 0x1000, -1);
+    };
+    // Starting to watch it counts as a change: writes made before may not have been read.
+    FastDraw::g_delta = {};
+    call(CbOffset, 0x40);
+    call(CbData, 5);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    FastDraw::g_delta = {};
+    FastDraw::NoteHandlesRead();
+    call(CbOffset, 0x40);
+    call(CbData, 5);
+    REQUIRE(FastDraw::g_delta.num_writes == 0);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 0);
+    call(CbData, 7);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    REQUIRE(FastDraw::g_delta.device_begin[0] == 0x30044);
+    FastDraw::g_delta = {};
+    Tegra::Nx2MarkGpuWritten(0x30040, 4);
+    call(CbOffset, 0x40);
+    call(CbData, 5);
+    Tegra::Nx2ClearGpuWrittenPages();
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    REQUIRE(FastDraw::g_delta.device_begin[0] == 0x30040);
+
+    // A guest CPU write since that resolve (a handle A -> B), then an upload repeating B: the
+    // delta still records it, so the next draw finds its handle words written and reads them
+    // again instead of keeping A. A resolve that reads memory between the write's start and
+    // its store doesn't lose it: the write is landing, then flagged.
+    FastDraw::g_delta = {};
+    FastDraw::NoteHandlesRead();
+    FastDraw::BeginMemoryChange();
+    FastDraw::NoteHandlesRead();
+    const u32 cpu_word = 9;
+    std::memcpy(replacement + 0x40, &cpu_word, sizeof(cpu_word));
+    call(CbOffset, 0x40);
+    call(CbData, 9);
+    REQUIRE(FastDraw::g_delta.num_writes == 1);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    REQUIRE(FastDraw::g_delta.device_begin[0] == 0x30040);
+    FastDraw::EndMemoryChange();
+    {
+        FastDraw::Delta next;
+        FastDraw::TakeDelta(next);
+        FastDraw::DeviceSpans spans;
+        spans.Update(f.memory, 0x100040, 4);
+        const std::array<std::pair<u32, u32>, 1> handle_words{{{0x40, 0x44}}};
+        REQUIRE(next.ReachesWords(0x100000, handle_words, spans));
+    }
+    // Until a full resolve reads memory again.
+    call(CbOffset, 0x40);
+    call(CbData, 9);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    FastDraw::g_delta = {};
+    FastDraw::NoteHandlesRead();
+    call(CbOffset, 0x40);
+    call(CbData, 9);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 0);
+    // Writes that don't tell the caches (WriteBlockUnsafe, audio capture buffers) count too.
+    const u32 unsafe_word = 11;
+    REQUIRE(process.GetMemory().WriteBlockUnsafe(0x20040, &unsafe_word, sizeof(unsafe_word)));
+    REQUIRE(word(replacement + 0x40) == 11);
+    REQUIRE(FastDraw::g_changes_landing.load() == 0);
+    call(CbOffset, 0x40);
+    call(CbData, 11);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    FastDraw::g_delta = {};
+    FastDraw::NoteHandlesRead();
+    // After anything the guest CPU could have synchronised with, it may have written pages the
+    // caches don't watch.
+    FastDraw::NoteSync();
+    call(CbOffset, 0x40);
+    call(CbData, 11);
+    REQUIRE(FastDraw::g_delta.num_device_writes == 1);
+    REQUIRE(FastDraw::g_delta.device_begin[0] == 0x30040);
+    f.memory.FlushCaching();
+    recorder.constant_data.clear();
 
     // A buffer the texture headers lie in takes the general path, which checks each write.
     engine.regs.tex_header.address_high = 0;
@@ -2018,7 +2109,11 @@ public:
     void Draw(bool, u32) override {}
     void DrawTexture() override {}
     void Clear(u32) override {}
-    void DispatchCompute() override {}
+    void DispatchCompute() override {
+        if (dispatch_compute) {
+            dispatch_compute();
+        }
+    }
     void ResetCounter(VideoCommon::QueryType) override {}
     void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
     void DisableGraphicsUniformBuffer(size_t, u32) override {}
@@ -2059,9 +2154,35 @@ public:
     Tegra::MemoryManager& memory;
     std::vector<Report> reports;
     std::optional<std::pair<GPUVAddr, u32>> owed_word;
+    std::function<void()> dispatch_compute;
 };
 
 } // Anonymous namespace
+
+TEST_CASE("Legacy compute launch rejects a shader capture error",
+          "[video_core][legacy_compute_capture]") {
+    Fixture f;
+    MappedPages pages{f};
+    FencedReports rasterizer{f.memory};
+    Tegra::Engines::KeplerCompute compute{f.memory};
+    compute.BindRasterizer(&rasterizer);
+    compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
+                       static_cast<u32>(MappedPages::gpu_address >> 8), true);
+    const auto launch = [&] {
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 0, true);
+    };
+    u32 captures{};
+    rasterizer.dispatch_compute = [&] {
+        ++captures;
+        throw Shader::RuntimeError("Shader capture rejected");
+    };
+    REQUIRE_NOTHROW(launch());
+    REQUIRE(captures == 1);
+
+    rasterizer.dispatch_compute = [&] { ++captures; };
+    REQUIRE_NOTHROW(launch());
+    CHECK(captures == 2);
+}
 
 TEST_CASE("Split tells guest memory writes from what only the GPU caches hold",
           "[video_core][gpu_split_dependencies]") {
@@ -2549,12 +2670,17 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(acquire(Equal, 5));
     CHECK(acquire(Mask, 4));
     drains(0);
-    // Not met by what the word settles at: it drains as before and waits. A poll passes once
-    // memory meets it, without a drain.
+    // Not met by what the word settles at: reports NotMet (no operation drain) and waits; polls
+    // while still unmet stay on the 1 ms valve without draining, and a poll passes once memory
+    // meets it, without a drain.
     const u64 operations = stats.drain_operation.load();
+    const u64 not_met = stats.trigger_not_met.load();
     CHECK_FALSE(acquire(Equal, 6));
-    CHECK(stats.drain_operation.load() == operations + 1);
+    CHECK(stats.drain_operation.load() == operations);
+    CHECK(stats.trigger_not_met.load() == not_met + 1);
     drains(1);
+    CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    drains(0);
     f.memory.Write<u32>(word, 6);
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
@@ -2690,15 +2816,34 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
-    // GPU acquires read a word mirrored releases go beside from the mirror shadow.
-    const u64 elsewhere = unsettled(AcquireUnsettled::Elsewhere);
+    // GPU acquires read a diverted word from the mirror shadow without draining when no write is queued.
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
     Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
     CHECK(acquire(Equal, 11));
-    drains(1);
-    CHECK(unsettled(AcquireUnsettled::Elsewhere) == elsewhere + 1);
+    drains(0);
     Tegra::Nx2MirrorShadow::Get().Clear();
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
+
+    // SettledWordAt reports Elsewhere on the syncpoint shim while an increment is in flight.
+    f.memory.SetNativeSyncpointShim(word);
+    release = false;
+    split.Defer(
+        [&release] {
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        0, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteSyncpointIncrement(0, VideoCommon::GpuSplit::Landing::AtRun);
+    split.Publish();
+    {
+        AcquireUnsettled why{};
+        CHECK_FALSE(split.SettledWordAt(f.memory, word, word_device, why));
+        CHECK(why == AcquireUnsettled::Elsewhere);
+    }
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    f.memory.SetNativeSyncpointShim(0);
 
     // A list word the back owes reads as its placeholder until it lands (Nx2NoteOwedListWord),
     // bit 31 set: what memory holds there decides nothing.

@@ -16,8 +16,8 @@
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
 #include "common/socket_types.h"
-#include "enet/enet.h"
 #include "network/packet.h"
+#include "network/room_enet.h"
 #include "network/room_member.h"
 
 namespace Network {
@@ -767,7 +767,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
 
     if (!room_member_impl->client) {
-        room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
+        room_member_impl->client = CreateRoomHost(nullptr, 1);
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
 
@@ -777,7 +777,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     enet_address_set_host(&address, server_addr);
     address.port = server_port;
     room_member_impl->server =
-        enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
+        enet_host_connect(room_member_impl->client, &address, RoomChannelCount, 0);
 
     if (!room_member_impl->server) {
         room_member_impl->SetState(State::Idle);
@@ -790,6 +790,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
         enet_peer_throttle_configure(room_member_impl->server, ENET_PEER_PACKET_THROTTLE_INTERVAL,
                                      ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
+        LOG_INFO(Network, "Room client negotiated ENet MTU: {} bytes", event.peer->mtu);
         room_member_impl->nickname = nick;
         room_member_impl->room_address = fmt::format("{}:{}", server_addr, server_port);
         room_member_impl->join_password = password;

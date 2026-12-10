@@ -78,7 +78,7 @@ std::optional<qulonglong> BuildOrdinal(const QString& tag) {
     return number;
 }
 
-constexpr char MergedLichiiBuild[] = "build-386";
+constexpr char MergedLichiiBuild[] = "build-596";
 
 bool KnownBuild(const QString& build) {
     static const QRegularExpression format(QStringLiteral("^[0-9A-Fa-f]{64}$"));

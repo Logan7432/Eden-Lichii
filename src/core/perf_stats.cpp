@@ -136,8 +136,7 @@ double PerfStats::GetLastFrameTimeScale() const {
 }
 
 void SpeedLimiter::DoSpeedLimiting(microseconds current_system_time_us) {
-    if (Settings::values.use_multi_core.GetValue() ||
-        !Settings::values.use_speed_limit.GetValue()) {
+    if (Settings::values.use_multi_core.GetValue() || !Settings::SpeedLimitEnabled()) {
         return;
     }
 

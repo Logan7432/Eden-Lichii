@@ -1,7 +1,11 @@
 # Lichii Mod Store server
 
 This standalone service serves a moderated catalog from SQLite and a directory of
-local files. The server does not fetch or proxy third-party files or previews.
+local files. The server does not fetch, proxy or rehost third-party files or
+previews. With `MODSTORE_GAMEBANANA_REFRESH` set (Compose uses `6h`), it reads
+each GameBanana listing's public file metadata from `gamebanana.com/apiv11`, one
+request a second, so file links stay current when authors replace or archive
+files. Archived, withdrawn and unscanned files are dropped from the listing.
 There is no public upload or account system.
 See [API.md](API.md) for the Qt contract and private admin routes.
 
@@ -95,8 +99,10 @@ printf '%s\n' '{"status":"approved"}' | sudo docker compose exec -T modstore \
 ```
 
 Set the same object to `rejected` to hide it. Rejection does not delete the
-bytes. Stop the service before running `seed-demo` on an existing catalog.
-Running it again doesn't overwrite records or undo moderation.
+bytes. Stop the service before running `seed-demo` on an existing catalog,
+then start it again to rebuild the public catalog snapshot. `serve` and
+`seed-demo` refuse to share a data directory while either is running.
+Running the seed again doesn't overwrite records or undo moderation.
 
 GameBanana entries are links to third-party listings, not locally hosted mods.
 See [the import guide](GAMEBANANA.md) to refresh them and remove the demo listings.

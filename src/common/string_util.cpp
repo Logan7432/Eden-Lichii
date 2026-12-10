@@ -115,7 +115,70 @@ std::string ReplaceAll(std::string result, const std::string& src, const std::st
     return result;
 }
 
+bool IsValidUTF8(std::string_view input) {
+    std::size_t at = 0;
+    while (at < input.size()) {
+        const auto byte = [&](std::size_t index) { return static_cast<u8>(input[index]); };
+        const u8 lead = byte(at);
+        if (lead < 0x80) {
+            ++at;
+            continue;
+        }
+        // The length a lead byte gives, and the range its first continuation byte must lie in:
+        // narrower after E0, ED, F0 and F4, which excludes overlong forms, the encoded surrogates
+        // U+D800 to U+DFFF and code points past U+10FFFF.
+        std::size_t length = 0;
+        u8 low = 0x80;
+        u8 high = 0xBF;
+        if (lead >= 0xC2 && lead <= 0xDF) {
+            length = 2;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            length = 3;
+            low = lead == 0xE0 ? 0xA0 : 0x80;
+            high = lead == 0xED ? 0x9F : 0xBF;
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            length = 4;
+            low = lead == 0xF0 ? 0x90 : 0x80;
+            high = lead == 0xF4 ? 0x8F : 0xBF;
+        } else {
+            return false; // A continuation byte, an overlong two-byte lead (C0, C1), or F5 to FF.
+        }
+        if (input.size() - at < length) {
+            return false; // Cut short.
+        }
+        if (byte(at + 1) < low || byte(at + 1) > high) {
+            return false;
+        }
+        for (std::size_t index = 2; index < length; ++index) {
+            if (byte(at + index) < 0x80 || byte(at + index) > 0xBF) {
+                return false;
+            }
+        }
+        at += length;
+    }
+    return true;
+}
+
+bool IsValidUTF16(std::u16string_view input) {
+    for (std::size_t at = 0; at < input.size(); ++at) {
+        const char16_t unit = input[at];
+        if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            return false; // A low surrogate with no high one before it.
+        }
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+            if (at + 1 == input.size() || input[at + 1] < 0xDC00 || input[at + 1] > 0xDFFF) {
+                return false; // A high surrogate with no low one after it.
+            }
+            ++at;
+        }
+    }
+    return true;
+}
+
 std::string UTF16ToUTF8(std::u16string_view input) {
+    if (!IsValidUTF16(input)) {
+        return "\xEF\xBF\xBD";
+    }
     std::string result;
     result.reserve(input.size() * 4);
     for (size_t i = 0; i < input.size(); ++i) {
@@ -150,6 +213,9 @@ std::string UTF16ToUTF8(std::u16string_view input) {
 }
 
 std::u16string UTF8ToUTF16(std::string_view input) {
+    if (!IsValidUTF8(input)) {
+        return u"\uFFFD";
+    }
     std::u16string result;
     result.reserve(input.size() * 2);
     for (size_t i = 0; i < input.size(); ) {
@@ -294,6 +360,15 @@ std::u16string UTF16StringFromFixedZeroTerminatedBuffer(std::u16string_view buff
         ++len;
     }
     return std::u16string(buffer.begin(), buffer.begin() + len);
+}
+
+std::string StringFromFixedZeroTerminatedBuffer(const char* buffer, std::size_t max_len) {
+    return StringFromFixedZeroTerminatedBuffer(std::string_view{buffer, max_len}, max_len);
+}
+
+std::u16string UTF16StringFromFixedZeroTerminatedBuffer(const char16_t* buffer,
+                                                        std::size_t max_len) {
+    return UTF16StringFromFixedZeroTerminatedBuffer(std::u16string_view{buffer, max_len}, max_len);
 }
 
 } // namespace Common

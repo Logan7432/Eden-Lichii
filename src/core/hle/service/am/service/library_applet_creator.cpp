@@ -7,10 +7,13 @@
 #include <unordered_set>
 
 #include "common/settings.h"
+#include "core/core.h"
+#include "core/file_sys/system_archive/system_archive.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_transfer_memory.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/applet_system_data.h"
 #include "core/hle/service/am/frontend/applets.h"
 #include "core/hle/service/am/library_applet_storage.h"
 #include "core/hle/service/am/process_creation.h"
@@ -27,11 +30,7 @@ namespace Service::AM {
 
 namespace {
 
-bool ShouldCreateGuestApplet(AppletId applet_id, const Applet& caller) {
-    const auto* caller_process = caller.process ? caller.process->GetHandle() : nullptr;
-    if (caller_process != nullptr && caller_process->IsSwitch2()) {
-        return false;
-    }
+bool IsLleApplet(AppletId applet_id) {
 #define X(Name, name)                                                                              \
     if (applet_id == AppletId::Name &&                                                             \
         Settings::values.name##_applet_mode.GetValue() != Settings::AppletMode::LLE) {             \
@@ -104,6 +103,31 @@ AppletProgramId AppletIdToProgramId(AppletId applet_id) {
     default:
         return static_cast<AppletProgramId>(0);
     }
+}
+
+bool ShouldCreateGuestApplet(Core::System& system, AppletId applet_id, const Applet& caller) {
+    const auto* caller_process = caller.process ? caller.process->GetHandle() : nullptr;
+    if (caller_process != nullptr && caller_process->IsSwitch2()) {
+        return false;
+    }
+
+    if (!IsLleApplet(applet_id)) {
+        return false;
+    }
+
+    const auto program_id = static_cast<u64>(AppletIdToProgramId(applet_id));
+    const auto missing = FindMissingAppletSystemData(system.GetContentProvider(),
+                                                     system.GetFileSystemController(), program_id);
+    if (!missing) {
+        return true;
+    }
+
+    const char* name = FileSys::SystemArchive::GetSystemArchiveName(*missing);
+    LOG_INFO(Service_AM,
+             "LLE applet {:016X} needs system archive {} ({:016X}), which the firmware does not "
+             "provide and Lichii cannot synthesize: using the HLE applet instead",
+             program_id, name != nullptr ? name : "unknown", *missing);
+    return false;
 }
 
 AppletId NormalizeAppletId(AppletId id) {
@@ -229,7 +253,7 @@ Result ILibraryAppletCreator::CreateLibraryApplet(
     applet_id = NormalizeAppletId(applet_id);
 
     std::shared_ptr<ILibraryAppletAccessor> library_applet;
-    if (ShouldCreateGuestApplet(applet_id, *m_applet)) {
+    if (ShouldCreateGuestApplet(system, applet_id, *m_applet)) {
         library_applet =
             CreateGuestApplet(system, m_window_system, m_applet, applet_id, library_applet_mode);
     }
@@ -257,7 +281,7 @@ Result ILibraryAppletCreator::CreateLibraryAppletEx(
     applet_id = NormalizeAppletId(applet_id);
 
     std::shared_ptr<ILibraryAppletAccessor> library_applet;
-    if (ShouldCreateGuestApplet(applet_id, *m_applet)) {
+    if (ShouldCreateGuestApplet(system, applet_id, *m_applet)) {
         library_applet =
             CreateGuestApplet(system, m_window_system, m_applet, applet_id, library_applet_mode);
     }

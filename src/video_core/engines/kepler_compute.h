@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "common/bit_field.h"
@@ -329,7 +330,7 @@ private:
     [[nodiscard]] bool DlssNetworkDroppedForGood() const;
     [[nodiscard]] VideoCore::GameDlssReason GameDlssBlocker() const;
     void UpdateGameDlssStatus(bool complete, VideoCore::GameDlssReason blocker);
-    std::pair<std::vector<u32>, std::vector<u32>> NativeImageHandles(GPUVAddr program);
+    const std::pair<std::vector<u32>, std::vector<u32>>& NativeImageHandles(GPUVAddr program);
     void RememberNativeUpscaleInput();
 
     /// This frame's DLSS evaluation (Fortune's Weave): whether its passes all ran, and whether
@@ -338,6 +339,7 @@ private:
         bool active{};
         bool spatial_only{};
         bool render_region{};
+        bool adjacent_handles{};
         bool output_pass{};
         u32 rejected{};
         u32 clean_evaluations{};
@@ -381,6 +383,8 @@ private:
     std::optional<Texture::TICEntry> dlss_motion_vectors;
     std::optional<Texture::TICEntry> dlss_depth;
     u32 dlss_contract_trace_count{};
+    /// Native key and grid of each traced dispatch shape, with how many of it were logged.
+    std::vector<std::pair<std::array<u64, 2>, u32>> dlss_contract_shapes;
     GPUVAddr dlss_motion_color{};
     VideoCommon::FireEmblemUpscale::FrameJitter fe_upscale_jitter;
     bool ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call);
@@ -430,6 +434,11 @@ private:
     std::optional<u32> indirect_list_slot{};
     /// The front's GPU-written list words in this engine's macros (Nx2ListIndirect).
     std::unique_ptr<Nx2ListIndirect::ComputeFront> list_front;
+    std::unordered_map<GPUVAddr, bool> native_srgb_cache;
+    std::unordered_map<GPUVAddr, std::pair<std::vector<u32>, std::vector<u32>>>
+        native_image_handles_cache;
+    GPUVAddr last_native_handles_program{};
+    const std::pair<std::vector<u32>, std::vector<u32>>* last_native_handles{};
 };
 
 #define ASSERT_REG_POSITION(field_name, position)                                                  \

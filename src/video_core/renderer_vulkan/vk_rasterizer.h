@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_types.h"
@@ -158,6 +159,7 @@ public:
     void SignalSyncPoint(u32 value) override;
     void SignalReference() override;
     void ReleaseFences(bool force = true) override;
+    void KickPendingFences() override;
     void FlushQueryResults(DAddr addr, u64 size) override;
     void FlushAndInvalidateRegion(
         DAddr addr, u64 size, VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
@@ -166,6 +168,7 @@ public:
     void TiledCacheBarrier() override;
     void FlushCommands() override;
     void TickFrame() override;
+    void OnBackFrameBoundary() override;
     bool AccelerateConditionalRendering() override;
     bool HasDrawTransformFeedback() override;
     bool AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
@@ -224,6 +227,7 @@ private:
     /// Remembers render target 0 of a draw that can hold Ocarina of Time's tonemapped image.
     void TrackOotTonemappedImage();
     bool TryNx2IndirectReset(bool is_indexed, u32 instance_count);
+    bool MayRunNx2IndirectReset(bool is_indexed, u32 instance_count, bool on_back);
 
     /// A stretch of a draw whose vertices all carry the same texture handle.
     struct AttributeHandleRun {
@@ -315,8 +319,9 @@ private:
     }
     /// What a draw leaves for Ocarina of Time's upscalers once recorded.
     void NoteOcarinaDraw(const GraphicsPipeline& pipeline);
+    void MarkOcarinaEffectsIfAlive();
 
-    void FlushWork();
+    void FlushWork(bool ends_pass = false);
 
     void TraceRenderState(bool is_indexed, const char* outcome, const Framebuffer* framebuffer);
 
@@ -359,8 +364,10 @@ private:
     void UpdateDepthBiasEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLogicOpEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs);
+    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                     const GraphicsPipeline* pipeline = nullptr);
+    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                const GraphicsPipeline* pipeline = nullptr);
     void UpdateFrontFace(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilOp(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& regs);
@@ -383,6 +390,11 @@ private:
                           u32 max_bindings, VertexInputState& state);
     /// Dynamic vertex input states built before, by the registers they were built from.
     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
+    /// The vertex stream strides the vertex input was last recorded with, and the streams its
+    /// attributes read: without extended dynamic state only the vertex input gives the host the
+    /// strides (UpdateVertexInput).
+    std::array<u32, VideoCommon::VertexInputKey::MaxEntries> input_strides{};
+    u32 input_stride_streams{};
 
     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
     bool ClearVolumeSlices(const Tegra::Engines::Maxwell3D::Regs& regs,
@@ -414,7 +426,8 @@ private:
     DescriptorPool descriptor_pool;
     GuestDescriptorQueue guest_descriptor_queue;
     /// EDEN_NX2_RENDER_UNLEND: the back's buffer entries of the draw it unlends.
-    GuestDescriptorQueue unlend_capture;
+    std::optional<GuestDescriptorQueue> unlend_capture;
+    GuestDescriptorQueue& UnlendCapture();
     ComputePassDescriptorQueue compute_pass_descriptor_queue;
     DescriptorBufferRing descriptor_buffer_ring;
     BlitImageHelper blit_image;
@@ -436,6 +449,7 @@ private:
     boost::container::static_vector<VkSampler, MAX_TEXTURES> sampler_handles;
 
     u32 draw_counter = 0;
+    u64 draw_counter_tick = 0;
     std::optional<u64> oot_camera_sample_frame;
     /// Why this frame's largest scene-target draw with a camera buffer gave no camera.
     struct OcarinaCameraRefusal {
@@ -471,6 +485,9 @@ private:
     bool oot_live_failed{};
     const char* oot_fallback_reason{};
     u32 oot_fallback_repeats{};
+    /// The frame the upscaler may be asked again after a reason it keeps declining, 0 when it is
+    /// not parked. Parked frames keep the network bypassed, which costs no upscaler attempt.
+    u64 oot_fallback_retry_frame{};
     std::optional<u64> oot_dlss_frame;
     std::array<f32, 2> oot_jitter_applied{}; ///< in the viewport state now (render pixels)
     std::array<f32, 2> oot_jitter_offset{};  ///< what oot_jitter_frame's scene draws used
@@ -480,7 +497,9 @@ private:
     VkImage oot_4k_guest_present{};
     std::optional<u64> oot_effects_frame;
     GPUVAddr oot_effects_address{};
-    VkImageView oot_effects_scene{};
+    VideoCommon::ImageViewId oot_effects_view{};
+    u32 oot_effects_generation{};
+    u32 oot_effects_stale_warnings{};
     struct OcarinaActorPose {
         u64 frame{};
         const Tegra::MemoryManager* channel{};
@@ -490,15 +509,29 @@ private:
         std::array<f32, 4> origin{};
         std::array<f32, 280 * 12> bones{};
     } oot_actor, oot_previous_actor;
+    struct OcarinaCameraFacts {
+        VideoCommon::OcarinaCameraBuffer values;
+        bool gpu_written;
+    };
     /// What Ocarina's temporal trackers read from guest memory and the buffer cache at a draw,
     /// taken at the draw's place in the stream (by the back for an unlent draw). GPURender applies
     /// it with its render targets to the Ocarina state, which only it changes.
     struct OcarinaDrawFacts {
         Tegra::MemoryManager* channel{};
-        std::optional<VideoCommon::OcarinaCameraBuffer> camera;
-        bool camera_gpu_written{};
-        std::optional<OcarinaActorPose> actor;
+        std::optional<OcarinaCameraFacts> camera;
+        std::unique_ptr<OcarinaActorPose> actor;
     };
+    [[nodiscard]] bool OcarinaTemporalMayRun() const;
+    mutable std::atomic<s8> oot_temporal_state{-1};
+    u64 oot_back_camera_area{};
+    bool oot_back_actor_captured{};
+    void TrackOcarinaDraw(u64 shader_hash, bool is_indexed, bool is_indirect);
+    [[nodiscard]] const ImageView* OcarinaCameraTarget() const;
+    [[nodiscard]] std::optional<OcarinaCameraFacts> CaptureOcarinaCamera();
+    void ApplyOcarinaCamera(const ImageView& color, const OcarinaCameraFacts& camera,
+                            const Tegra::MemoryManager* channel);
+    [[nodiscard]] std::optional<OcarinaActorPose> CaptureOcarinaActor();
+    void ApplyOcarinaActor(const OcarinaActorPose& pose);
     [[nodiscard]] std::unique_ptr<OcarinaDrawFacts> CaptureOcarinaFacts(u64 shader_hash,
                                                                         bool is_indexed,
                                                                         bool is_indirect);
@@ -510,9 +543,16 @@ private:
     bool mesh_draw{}; ///< the draw being prepared uses a task/mesh pipeline
     /// Fragment output components the dynamic color write mask was last recorded with
     u32 last_color_output_mask{};
+    u32 last_integer_targets{};
+    /// The render targets' formats the integer mask above was taken from
+    u64 last_target_formats{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags dynamic_state_mask{};
+    bool any_draw_debug_active{};
+    bool indirect_reset_enabled{true};
+    bool last_repack_dynamic_input{};
+    const Tegra::Engines::Maxwell3D* last_repack_engine{};
+    bool RunDrawDebugHooks(bool is_indexed);
     VideoCommon::OotNetwork::BypassState oot_network_bypass;
-    u32 mesh_emulation_groups{};             ///< mesh workgroups of the emulated draw
-    u32 mesh_emulation_vertices_per_group{}; ///< 0 unless the draw is an emulated mesh draw
     /// Mesh emulation diagnostics with a task program: one draw's distribution arguments.
     struct {
         std::span<const u8> args;
@@ -521,11 +561,6 @@ private:
         u32 capacity{};
         bool pending{};
     } mesh_task_probe;
-    /// With a task program: the vkCmdDrawIndirect arguments the distribution pass writes.
-    struct {
-        VkBuffer buffer{};
-        VkDeviceSize offset{};
-    } mesh_emulation_indirect;
     /// Mesh emulation diagnostics: one draw's output, read back once the GPU has written it.
     struct MeshEmulationProbe {
         std::span<const u8> data;
@@ -558,8 +593,10 @@ private:
     /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
     /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
     /// they were requested may be older than the submission that writes them.
-    boost::container::static_vector<StagingBufferRef, 4> mesh_draw_buffers;
+    boost::container::small_vector<StagingBufferRef, 4> mesh_draw_buffers;
     bool mesh_arena_used{};
+    bool mesh_chunking_logged{};
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
     void ReleaseMeshEmulationBuffers();
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.
@@ -633,7 +670,11 @@ private:
 
     /// The buffer half of an inline upload: uploads into GPU-written buffer data. Whether it
     /// uploaded.
-    bool InlineBufferHalf(DAddr cpu_addr, size_t copy_size, std::span<const u8> memory);
+    bool InlineBufferHalf(DAddr cpu_addr, size_t copy_size, std::span<const u8> memory, bool defer,
+                          VideoCommon::CommandArena* collect_arena = nullptr);
+    void TickFrameRender();
+    void TickFrameBackFull();
+    void TickFrameBackLight();
     void TraceInlineToMemory(GPUVAddr address, size_t copy_size, std::span<const u8> memory,
                              std::optional<DAddr> cpu_addr);
     /// The back (EDEN_NX2_RENDER_POST_INLINE): writes guest memory and runs the buffer half
@@ -660,7 +701,7 @@ private:
     template <typename Size>
     bool BackTakesInvalidation(std::span<const std::pair<DAddr, Size>> ranges,
                                VideoCommon::GpuSplit::InvalSite site, VideoCommon::CacheType rest,
-                               bool gpu_written = false);
+                               bool gpu_written = false, bool already_stamped = false);
     /// The back (EDEN_NX2_RENDER_GATHER_E): a gather's uploads into GPU-written buffer data.
     VideoCommon::CommandArena gather_commands;
     /// The back (EDEN_NX2_RENDER_LIST_WORDS_E): whether it records a list word snapshot or owed
@@ -733,12 +774,38 @@ private:
         Maxwell::PrimitiveTopology topology{};
     };
     UnlentLookup unlent_lookup;
+    /// Ensures `engine.render_view_writes` exists with Vulkan's dynamic-features-aware KeyMask.
+    void EnsureRenderViewWrites(Tegra::Engines::Maxwell3D& engine);
+
+    /// Engine whose vertex buffer bindings GPURender's shadow cache currently holds.
+    const Tegra::Engines::Maxwell3D* unlent_vb_engine{};
+    const Tegra::Engines::Maxwell3D* vertex_repack_engine{};
+    std::array<u64, Tegra::Engines::Maxwell3D::Regs::NUM_REGS / 64> vulkan_key_mask{};
+    /// Last 16 single-page device addresses verified clean across all page filters and GPU-written map.
+    struct CleanInvalGens {
+        u64 pipe_gen{~u64{0}};
+        u64 tex_gen{~u64{0}};
+        u64 qry_gen{~u64{0}};
+        u64 gpu_gen{~u64{0}};
+        bool operator==(const CleanInvalGens&) const = default;
+    };
+    CleanInvalGens clean_inval_gens{};
+    struct CleanInvalEntry {
+        DAddr page{};
+        u32 epoch{};
+    };
+    static constexpr size_t CleanInvalTableSize = 128;
+    std::array<CleanInvalEntry, CleanInvalTableSize> clean_inval_table{};
+    u32 clean_inval_epoch{1};
+    /// GPURender's currently bound channel address space (updated by posted BindChannel).
+    Tegra::MemoryManager* render_gpu_memory{};
     /// With EDEN_NX2_RENDER_VERIFY_EVERY: the vertex input recorded last and its tick.
     VideoCommon::VertexInputKey recorded_input_key;
     u64 recorded_input_tick{};
     /// The back forced this lent clear to compare its view (EDEN_NX2_RENDER_VERIFY_EVERY).
     bool unlend_verify_clear{};
     u64 unlend_clear_candidates{};
+    u64 unlent_frame_ticks{};
     float depth_bias_slope_scale = 1.0f;
     VertexInputState recorded_vertex_input;
     bool vertex_input_recorded{};
