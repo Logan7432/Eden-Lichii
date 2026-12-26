@@ -204,6 +204,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
 #include "common/npln_patch_catalog.h"
+#include "common/nx2_activity.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "common/string_util.h"
@@ -1060,6 +1061,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         }
         launch =
             Core::ParseLaunchParams(*QtCommon::system, args_cstr.size(), args_cstr.data(), nullptr);
+        if (launch->override_gdb_port) {
+            Settings::SetGdbStubLaunchPort(*launch->override_gdb_port);
+        }
     }
     const bool launch_home = launch && launch->filepath.empty() && !launch->launch_setup &&
                              launch->launch_qlaunch;
@@ -1092,17 +1096,17 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
         QMessageBox::warning(this, tr("Broken Vulkan Installation Detected"),
                              tr("Vulkan initialization failed during boot."));
-#ifdef HAS_OPENGL
-        Settings::values.renderer_backend = Settings::RendererBackend::OpenGL_GLSL;
-#else
         Settings::values.renderer_backend = Settings::RendererBackend::Null;
-#endif
 
         UpdateAPIText();
         renderer_status_button->setDisabled(true);
         renderer_status_button->setChecked(false);
     } else {
+#ifdef _WIN32
+        VkDeviceInfo::PopulateRecords(vk_device_records, nullptr);
+#else
         VkDeviceInfo::PopulateRecords(vk_device_records, this->window()->windowHandle());
+#endif
     }
 
     // On macOS, SDL video would pump AppKit events alongside Qt and disrupt native menus.
@@ -8074,6 +8078,8 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         QtCommon::system->Load(*render_window, filename.toStdString(), params)};
 
     if (result != Core::SystemResultStatus::Success) {
+        render_window->ReleaseRenderTarget();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         switch (result) {
         case Core::SystemResultStatus::ErrorMemoryAllocation:
             QMessageBox::critical(
@@ -8181,6 +8187,9 @@ bool MainWindow::ConfirmLowRamBoot(const QString& filename,
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                           StartGameType type) {
+    if (shutdown_game_in_progress) {
+        return;
+    }
 #ifdef HAS_FLYHIGH
     // Frame generation was turned on in the settings, where nothing offers the model: offer it
     // once before the first game.
@@ -8283,7 +8292,18 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     speed_limit_before_hotkeys.reset();
     Settings::LogSettings();
 
-    if (UISettings::values.select_user_on_boot && !user_flag_cmd_line) {
+    if (!params.preselected_user_parameters.empty()) {
+        const auto uid = Service::AM::ReadPreselectedUser(params.preselected_user_parameters.back());
+        const auto index =
+            uid ? Service::Account::ProfileManager{}.GetUserIndex(*uid) : std::nullopt;
+        if (index) {
+            Settings::values.current_user = static_cast<s32>(*index);
+        } else {
+            params.preselected_user_parameters.clear();
+        }
+    }
+    if (UISettings::values.select_user_on_boot && !user_flag_cmd_line &&
+        params.preselected_user_parameters.empty()) {
         const Core::Frontend::ProfileSelectParameters parameters{
             .mode = Service::AM::Frontend::UiMode::UserSelector,
             .invalid_uid_list = {},
@@ -8887,9 +8907,14 @@ void MainWindow::OnEmulationStopped() {
 }
 
 void MainWindow::ShutdownGame() {
-    if (!emulation_running) {
+    if (!emulation_running || shutdown_game_in_progress) {
         return;
     }
+
+    shutdown_game_in_progress = true;
+    SCOPE_EXIT {
+        shutdown_game_in_progress = false;
+    };
 
     if (bug_report_dialog) {
         bug_report_dialog->StopCapture();
@@ -9144,8 +9169,6 @@ void MainWindow::OnGameListRemoveFile(u64 program_id, QtCommon::Game::GameListRe
                                       const std::string& game_path) {
     const QString question = [target] {
         switch (target) {
-        case QtCommon::Game::GameListRemoveTarget::GlShaderCache:
-            return tr("Delete OpenGL Transferable Shader Cache?");
         case QtCommon::Game::GameListRemoveTarget::VkShaderCache:
             return tr("Delete Vulkan Transferable Shader Cache?");
         case QtCommon::Game::GameListRemoveTarget::AllShaderCache:
@@ -9167,8 +9190,6 @@ void MainWindow::OnGameListRemoveFile(u64 program_id, QtCommon::Game::GameListRe
     switch (target) {
     case QtCommon::Game::GameListRemoveTarget::VkShaderCache:
         QtCommon::Game::RemoveVulkanDriverPipelineCache(program_id);
-        [[fallthrough]];
-    case QtCommon::Game::GameListRemoveTarget::GlShaderCache:
         QtCommon::Game::RemoveTransferableShaderCache(program_id, target);
         break;
     case QtCommon::Game::GameListRemoveTarget::AllShaderCache:
@@ -9573,11 +9594,13 @@ void MainWindow::OnMenuInstallToNAND() {
 
     install_progress = new QProgressDialog(QString{}, tr("Cancel"), 0, total_size, this);
     install_progress->setWindowFlags(windowFlags() & ~Qt::WindowMaximizeButtonHint);
-    install_progress->setAttribute(Qt::WA_DeleteOnClose, true);
     install_progress->setFixedWidth(installDialog.GetMinimumWidth() + 40);
     install_progress->show();
 
     for (const QString& file : files) {
+        if (install_progress->wasCanceled()) {
+            break;
+        }
         install_progress->setWindowTitle(tr("%n file(s) remaining", "", remaining));
         install_progress->setLabelText(
             tr("Installing file \"%1\"...").arg(QFileInfo(file).fileName()));
@@ -9637,6 +9660,7 @@ void MainWindow::OnMenuInstallToNAND() {
     }
 
     install_progress->close();
+    install_progress->deleteLater();
 
     if (detected_base_install) {
         QMessageBox::warning(
@@ -9771,6 +9795,10 @@ void MainWindow::OnPauseContinueGame() {
 }
 
 void MainWindow::OnStopGame() {
+    if (!emulation_running || shutdown_game_in_progress || shutdown_dialog) {
+        return;
+    }
+
     if (ConfirmShutdownGame()) {
         play_time_manager->Stop();
         if (OnShutdownBegin()) {
@@ -9815,6 +9843,12 @@ void MainWindow::OnLoadComplete() {
 }
 
 void MainWindow::OnExecuteProgram(std::size_t program_index) {
+    if (!emulation_running || shutdown_game_in_progress || shutdown_dialog) {
+        LOG_WARNING(Frontend, "Dropping ExecuteProgram of index {}: no active session",
+                    program_index);
+        return;
+    }
+
     const u64 previous_program_id = QtCommon::system->GetApplicationProcessProgramID();
 
     const auto current_path =
@@ -9892,6 +9926,9 @@ bool MainWindow::OnLaunchInNewSession(u64 program_id, std::vector<std::vector<u8
 }
 
 void MainWindow::OnExit() {
+    if (shutdown_dialog) {
+        return;
+    }
     ShutdownGame();
 }
 
@@ -10993,24 +11030,9 @@ void MainWindow::OnToggleAdaptingFilter() {
 void MainWindow::OnToggleGraphicsAPI() {
     auto api = Settings::values.renderer_backend.GetValue();
     switch (api) {
-#ifdef HAS_OPENGL
-    case Settings::RendererBackend::Vulkan:
-        api = Settings::RendererBackend::OpenGL_GLSL;
-        break;
-    case Settings::RendererBackend::OpenGL_GLSL:
-        api = Settings::RendererBackend::OpenGL_GLASM;
-        break;
-    case Settings::RendererBackend::OpenGL_GLASM:
-        api = Settings::RendererBackend::OpenGL_SPIRV;
-        break;
-    case Settings::RendererBackend::OpenGL_SPIRV:
-        api = Settings::RendererBackend::Null;
-        break;
-#else
     case Settings::RendererBackend::Vulkan:
         api = Settings::RendererBackend::Null;
         break;
-#endif
     case Settings::RendererBackend::Null:
         api = Settings::RendererBackend::Vulkan;
         break;
@@ -11932,7 +11954,8 @@ void MainWindow::OnGameListEditNupMetadata(const std::string& game_path) {
 
     const auto cancel = nup_cancel;
     auto last_update = std::make_shared<std::chrono::steady_clock::time_point>();
-    nup_watcher.setFuture(QtConcurrent::run([this, archive, edit, cancel, last_update] {
+    nup_watcher.setFuture(QtConcurrent::run([this, archive, edit, cancel, last_update,
+                                             readers = QtCommon::vfs] {
         std::string error;
         const auto on_progress = [this,
                                   last_update](const FileSys::Nup::PackProgress& progress) {
@@ -11952,7 +11975,8 @@ void MainWindow::OnGameListEditNupMetadata(const std::string& game_path) {
                 Qt::QueuedConnection);
         };
         const auto result =
-            FileSys::Nup::EditNupMetadata(archive, edit, &error, cancel.get(), on_progress);
+            FileSys::Nup::EditNupMetadata(archive, edit, &error, cancel.get(), on_progress,
+                                          readers.get());
         QMetaObject::invokeMethod(
             this,
             [this, result, error] {
@@ -12205,7 +12229,8 @@ void MainWindow::CheckForUpdates(bool manual) {
     }
     update_check_running = true;
     update_check_manual = manual;
-    update_future = QtConcurrent::run([] { return UpdateChecker::Check(); });
+    update_future = QtConcurrent::run(
+        [] { return UpdateChecker::Check(UpdateChecker::Channel::Stable); });
     update_watcher.setFuture(update_future);
 }
 
@@ -12431,6 +12456,8 @@ void MainWindow::UpdateStatusBar() {
         status_bar_update_timer.stop();
         return;
     }
+
+    Common::Nx2Activity::CheckForSleep();
 
     if (Settings::values.tas_enable)
         tas_label->setText(GetTasStateDescription());
@@ -12834,8 +12861,8 @@ void MainWindow::SetFirmwareVersion() {
     ui->menu_Applets->setEnabled(true);
     ui->menu_Create_Shortcuts->setEnabled(true);
 
-    const std::string display_version(firmware_data.display_version.data());
-    const std::string display_title(firmware_data.display_title.data());
+    const std::string display_version = firmware_data.DisplayVersion();
+    const std::string display_title = firmware_data.DisplayTitle();
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_version);
 

@@ -4,6 +4,7 @@
 #include "common/literals.h"
 
 #include "common/memory_detect.h"
+#include "core/debugger/nx2_bug_bundle.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "frontend_common/data_manager.h"
 #include "hid_core/hid_core.h"
@@ -217,18 +218,20 @@ void Init(QWidget* root) {
 
     system = std::make_unique<Core::System>();
     vfs = std::make_unique<FileSys::RealVfsFilesystem>();
+    system->SetFilesystem(vfs);
     provider = std::make_unique<FileSys::ManualContentProvider>(Game::ReadHomeMenuArtwork);
 
     // initialization stuff
     Common::FS::CreateEdenPaths();
 
-    system->Initialize();
-
     Common::Log::Initialize();
     Common::Log::Start();
+
+    system->Initialize();
 #ifdef _WIN32
     Common::Windows::InstallCrashHandler(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir));
 #endif
+    Core::Nx2Debug::KeepCrashRecord();
 
     Network::Init();
 

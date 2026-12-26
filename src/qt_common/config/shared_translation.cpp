@@ -141,6 +141,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, cpu_ticks, tr("Custom CPU Ticks"),
            tr("Set a custom value of CPU ticks. Higher values can increase performance, but may "
               "cause deadlocks. A range of 77-21000 is recommended."));
+#ifdef ARCHITECTURE_x86_64
+    INSERT(Settings, static_cpu, QString(), QString());
+#endif
+    INSERT(Settings, yield_backoff, QString(), QString());
     INSERT(Settings, cpu_backend, tr("Backend:"), QString());
 
     // Cpu Debug
@@ -388,6 +392,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, frame_gen_flyhigh_protect_hud, tr("Keep HUD Still (FlyHigh)"),
            tr("Pixels that have not changed for several frames, such as a HUD, are shown as they "
               "are instead of being interpolated."));
+    INSERT(Settings, frame_gen_flyhigh_precise_motion, QString(), QString());
+    INSERT(Settings, frame_gen_flyhigh_gpu_priority, QString(), QString());
     INSERT(Settings, frame_gen_dump_flow, tr("Dump Optical Flow"), QString());
 
     // Renderer (Advanced Graphics)
@@ -702,11 +708,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
     translations->insert(
         {Settings::EnumMetadata<Settings::RendererBackend>::Index(),
          {PAIR(RendererBackend, Vulkan, tr("Vulkan")),
-#ifdef HAS_OPENGL
-          PAIR(RendererBackend, OpenGL_GLSL, tr("OpenGL GLSL")),
-          PAIR(RendererBackend, OpenGL_GLASM, tr("OpenGL GLASM (Assembly Shaders, NVIDIA Only)")),
-          PAIR(RendererBackend, OpenGL_SPIRV, tr("OpenGL SPIR-V (Experimental, AMD/Mesa Only)")),
-#endif
           PAIR(RendererBackend, Null, tr("Null"))}});
     translations->insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {

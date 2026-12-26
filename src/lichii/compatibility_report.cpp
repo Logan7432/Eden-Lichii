@@ -196,8 +196,7 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
     line(setup, QStringLiteral("ram"), tr("RAM (optional)"), session.ram);
     graphics_api = new QComboBox(this);
     graphics_api->setObjectName(QStringLiteral("graphicsApi"));
-    graphics_api->addItems(
-        {QStringLiteral("Unknown"), QStringLiteral("Vulkan"), QStringLiteral("OpenGL")});
+    graphics_api->addItems({QStringLiteral("Unknown"), QStringLiteral("Vulkan")});
     graphics_api->setCurrentText(Known(session.graphics_api));
     setup->addRow(tr("Graphics API"), graphics_api);
     paragraph(setup, QStringLiteral("settings"), tr("Launch settings"), Known(session.settings));

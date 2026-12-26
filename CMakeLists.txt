@@ -320,7 +320,7 @@ cmake_dependent_option(ENABLE_RENHDRUM "Build RenHDrum controller output from so
 option(ENABLE_WEB_SERVICE "Enable web services (telemetry, etc.)" ON)
 option(ENABLE_WIFI_SCAN "Enable WiFi scanning" OFF)
 
-cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" ON "ENABLE_QT" OFF)
+cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" OFF "ENABLE_QT" OFF)
 
 option(LICHII_TESTS "Compile tests" "${BUILD_TESTING}")
 

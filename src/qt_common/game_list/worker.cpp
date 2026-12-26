@@ -22,7 +22,9 @@
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/crypto/ncz_decompressor.h"
 #include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/fs_filesystem.h"
@@ -45,6 +47,11 @@
 #include "qt_common/util/game.h"
 
 namespace {
+
+bool ReadsCancelled() {
+    const auto* const limit = Core::Crypto::SolidDecodeLimit::Current();
+    return limit != nullptr && limit->Cancelled();
+}
 
 struct PendingRow {
     explicit PendingRow(QList<QStandardItem*> row) : items{std::move(row)} {}
@@ -72,6 +79,9 @@ QString GetGameListCachedObject(const std::string& filename, const std::string& 
 
     if (!Common::FS::Exists(path)) {
         const auto str = generator();
+        if (ReadsCancelled()) {
+            return str;
+        }
 
         QFile file{QString::fromStdString(path)};
         if (file.open(QFile::WriteOnly)) {
@@ -108,6 +118,9 @@ std::pair<std::vector<u8>, std::string> GetGameListCachedObject(
 
     if (!Common::FS::Exists(path1) || !Common::FS::Exists(path2)) {
         const auto [icon, nacp] = generator();
+        if (ReadsCancelled()) {
+            return std::make_pair(icon, nacp);
+        }
 
         QFile file1{QString::fromStdString(path1)};
         if (!file1.open(QFile::WriteOnly)) {
@@ -162,7 +175,9 @@ void GetMetadataFromControlNCA(const FileSys::PatchManager& patch_manager, const
     std::tie(icon, name) = GetGameListCachedObject(
         fmt::format("{:016X}", patch_manager.GetTitleID()), {}, [&patch_manager, &nca] {
             const auto [nacp, icon_f] = patch_manager.ParseControlNCA(nca);
-            return std::make_pair(icon_f->ReadAllBytes(), nacp->GetApplicationName());
+            return std::make_pair(
+                icon_f ? FileSys::ReadDeliveredBytes(*icon_f, icon_f->GetSize()) : std::vector<u8>{},
+                nacp ? nacp->GetApplicationName() : std::string{});
         });
 }
 
@@ -567,7 +582,8 @@ void GameListWorker::ScanFileSystem(ScanTarget target, const std::vector<std::fi
         const auto res2 = loader->ReadProgramId(program_id);
 
         if (target == ScanTarget::FillManualContentProvider) {
-            if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA) {
+            if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
+                FileSys::IsBaseApplicationTitleID(program_id)) {
                 provider->AddEntry(FileSys::TitleType::Application,
                                    FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
                                    program_id, file);
@@ -677,6 +693,7 @@ void GameListWorker::ScanFileSystem(ScanTarget target, const std::vector<std::fi
 }
 
 void GameListWorker::run() {
+    const Core::Crypto::SolidDecodeLimit stop_reads{stop_requested, ~u64{}};
     const auto started = std::chrono::steady_clock::now();
     watch_list.clear();
     loose_dumps.clear();

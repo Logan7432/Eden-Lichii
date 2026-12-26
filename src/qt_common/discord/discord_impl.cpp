@@ -12,7 +12,6 @@
 #include <boost/algorithm/string/replace.hpp>
 #include "common/httplib.h"
 
-#include <discord_rpc.h>
 #include <fmt/format.h>
 
 #include "common/common_types.h"
@@ -52,20 +51,16 @@ std::optional<std::string> FetchFromCovers(const std::string& file_name, bool wa
 
 } // namespace
 
-DiscordImpl::DiscordImpl(Core::System& system_) : system{system_} {
-    DiscordEventHandlers handlers{};
-    // The number is the client ID for Eden, it's used for images and the
-    // application name
-    Discord_Initialize("1397286652128264252", &handlers, 1, nullptr);
-}
+DiscordImpl::DiscordImpl(Core::System& system_)
+    : system{system_},
+      // The number is the client ID for Eden, it's used for images and the
+      // application name
+      ipc{"1397286652128264252"} {}
 
-DiscordImpl::~DiscordImpl() {
-    Discord_ClearPresence();
-    Discord_Shutdown();
-}
+DiscordImpl::~DiscordImpl() = default;
 
 void DiscordImpl::Pause() {
-    Discord_ClearPresence();
+    ipc.ClearActivity();
 }
 
 std::string DiscordImpl::GetGameString(const std::string& title) {
@@ -104,19 +99,19 @@ void DiscordImpl::UpdateGameStatus(std::string_view game_url, bool has_boxart) {
     s64 start_time = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
-    DiscordRichPresence presence{};
+    Ipc::Activity presence{};
 
-    presence.largeImageKey = url.c_str();
-    presence.largeImageText = game_title.c_str();
-    presence.smallImageKey = DEFAULT_DISCORD_IMAGE;
-    presence.smallImageText = DEFAULT_DISCORD_TEXT;
-    presence.state = game_title.c_str();
-    presence.status_display_type = DiscordStatusDisplayType_State;
+    presence.large_image = url;
+    presence.large_text = game_title;
+    presence.small_image = DEFAULT_DISCORD_IMAGE;
+    presence.small_text = DEFAULT_DISCORD_TEXT;
+    presence.state = game_title;
+    presence.status_display_type = Ipc::StatusDisplayType::State;
     const std::string details =
         game_version.empty() ? "Currently in game" : fmt::format("Version {}", game_version);
-    presence.details = details.c_str();
-    presence.startTimestamp = start_time;
-    Discord_UpdatePresence(&presence);
+    presence.details = details;
+    presence.start_timestamp = start_time;
+    ipc.SetActivity(presence);
 }
 
 void DiscordImpl::Update() {
@@ -174,12 +169,12 @@ void DiscordImpl::Update() {
     s64 start_time = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
-    DiscordRichPresence presence{};
-    presence.largeImageKey = DEFAULT_DISCORD_IMAGE;
-    presence.largeImageText = DEFAULT_DISCORD_TEXT;
-    presence.status_display_type = DiscordStatusDisplayType_Name;
+    Ipc::Activity presence{};
+    presence.large_image = DEFAULT_DISCORD_IMAGE;
+    presence.large_text = DEFAULT_DISCORD_TEXT;
+    presence.status_display_type = Ipc::StatusDisplayType::Name;
     presence.details = "Currently not in game";
-    presence.startTimestamp = start_time;
-    Discord_UpdatePresence(&presence);
+    presence.start_timestamp = start_time;
+    ipc.SetActivity(presence);
 }
 } // namespace DiscordRPC

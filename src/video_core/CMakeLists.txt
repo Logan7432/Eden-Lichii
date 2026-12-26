@@ -620,13 +620,6 @@ target_sources(video_core PRIVATE
     renderer_vulkan/vk_frame_generator.h
 )
 
-if (ENABLE_OPENGL)
-    target_sources(video_core PRIVATE
-        renderer_opengl/gl_frame_presenter.cpp
-        renderer_opengl/gl_frame_presenter.h
-    )
-endif()
-
 if (TARGET lsfg-vk)
     target_link_libraries(video_core PRIVATE lsfg-vk)
     target_compile_definitions(video_core PRIVATE EDEN_FRAME_GENERATION)

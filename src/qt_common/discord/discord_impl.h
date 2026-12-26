@@ -9,6 +9,9 @@
 #include "discord.h"
 
 #include <string>
+#include <string_view>
+
+#include "qt_common/discord/ipc/discord_ipc.h"
 
 namespace Core {
 class System;
@@ -31,6 +34,7 @@ private:
     std::string game_title{};
     std::string game_version{};
     Core::System& system;
+    Ipc::Client ipc;
 };
 
 } // namespace DiscordRPC

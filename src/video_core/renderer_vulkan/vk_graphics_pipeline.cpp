@@ -727,7 +727,7 @@ GraphicsPipeline::GraphicsPipeline(
                 r.second = (std::max)(r.second, end);
             }
         };
-        const auto add = [&](const auto& descriptors) {
+        const auto add = [&handles, info, &add_cbuf_span](const auto& descriptors) {
             for (const auto& desc : descriptors) {
                 if constexpr (requires { desc.handle_program; }) {
                     if (desc.handle_program != ~0U) {

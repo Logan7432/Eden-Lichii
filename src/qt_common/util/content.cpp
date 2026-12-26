@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
 #include "qt_common/util/content.h"
 #include "qt_common/util/game.h"
 
@@ -17,12 +18,32 @@
 #include "qt_common/abstract/progress.h"
 #include "qt_common/qt_common.h"
 
+#include <atomic>
+#include <filesystem>
+#include <memory>
+
 #include <JlCompress.h>
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
 
 namespace QtCommon::Content {
+
+namespace {
+
+QtProgressCallback MakeProgressCallback(Frontend::QtProgressDialog* progress) {
+    return [progress, last = std::make_shared<std::atomic<int>>(-1)](std::size_t total,
+                                                                     std::size_t processed) {
+        const int percent = total == 0 ? 0 : static_cast<int>((processed * 100) / total);
+        if (last->exchange(percent) != percent) {
+            QMetaObject::invokeMethod(progress, "setValue", Qt::QueuedConnection,
+                                      Q_ARG(int, percent));
+        }
+        return !progress->wasCanceled();
+    };
+}
+
+} // namespace
 
 bool CheckGameFirmware(u64 program_id) {
     if (FirmwareManager::GameRequiresFirmware(program_id) &&
@@ -173,7 +194,7 @@ void InstallFirmware(const QString& location, bool recursive) {
 
     const auto pair = FirmwareManager::GetFirmwareVersion(*system);
     const auto firmware_data = pair.first;
-    const std::string display_version(firmware_data.display_version.data());
+    const std::string display_version = firmware_data.DisplayVersion();
 
     result = FirmwareInstallResult::Success;
     QtCommon::Frontend::Information(successTitle, GetFirmwareInstallResultString(result).arg(
@@ -297,7 +318,7 @@ void FixProfiles() {
     // TODO: better solution
     system->GetProfileManager().ResetUserSaveFile();
     std::vector<std::string> orphaned = system->GetProfileManager().FindOrphanedProfiles();
-    std::vector<std::string> good = system->GetProfileManager().FindGoodProfiles();
+    std::vector<std::string> good = system->GetProfileManager().FindExistingProfileStrings();
 
     // no orphaned dirs--all good :)
     if (orphaned.empty())
@@ -312,6 +333,12 @@ void FixProfiles() {
 
     for (const std::string& s : orphaned) {
         qorphaned = qorphaned % QStringLiteral("<br>") % QString::fromStdString(s);
+    }
+
+    const std::string system_profile(32, '0');
+    if (Common::FS::Exists(Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir) /
+                           "user/save/0000000000000000" / system_profile)) {
+        good.insert(good.begin(), system_profile);
     }
 
     QString qgood;
@@ -385,12 +412,7 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
     progress->setTitle(tr("Exporting"));
     progress->show();
 
-    auto progress_callback = [=](size_t total_size, size_t processed_size) {
-        QMetaObject::invokeMethod(
-            progress, "setValue", Qt::DirectConnection,
-            Q_ARG(int, static_cast<int>((processed_size * 100) / total_size)));
-        return !progress->wasCanceled();
-    };
+    const auto progress_callback = MakeProgressCallback(progress);
 
     QFuture<bool> future = QtConcurrent::run([=]() {
         return QtCommon::Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
@@ -423,8 +445,6 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
 
 void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::string& user_id,
                    std::function<void()> callback) {
-    const std::string dir = FrontendCommon::DataManager::GetDataDirString(data_dir, user_id);
-
     using namespace QtCommon::Frontend;
 
     const QString zip_dump_location =
@@ -448,53 +468,42 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
     progress->setTitle(tr("Importing"));
     progress->show();
 
-    // to prevent GUI mangling we have to run this in a thread as well
-    QFuture<bool> delete_future = QtConcurrent::run([=]() {
-        FrontendCommon::DataManager::ClearDir(data_dir, user_id);
-        return !progress->wasCanceled();
+    const auto progress_callback = MakeProgressCallback(progress);
+
+    QFuture<bool> future = QtConcurrent::run([=]() {
+        return FrontendCommon::DataManager::AtomicReplaceDataDir(
+            data_dir, user_id, [&](const std::filesystem::path& staging_dir) {
+                return !QtCommon::Compress::extractDir(
+                            zip_dump_location,
+                            QString::fromStdString(Common::FS::PathToUTF8String(staging_dir)),
+                            progress_callback)
+                            .empty();
+            });
     });
 
-    QFutureWatcher<bool>* delete_watcher = new QFutureWatcher<bool>(rootObject);
-    delete_watcher->setFuture(delete_future);
+    QFutureWatcher<bool>* watcher = new QFutureWatcher<bool>(rootObject);
 
-    QObject::connect(delete_watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-        auto progress_callback = [=](size_t total_size, size_t processed_size) {
-            QMetaObject::invokeMethod(
-                progress, "setValue", Qt::DirectConnection,
-                Q_ARG(int, static_cast<int>((processed_size * 100) / total_size)));
-            return !progress->wasCanceled();
-        };
+    QObject::connect(watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
+        const bool canceled = progress->wasCanceled();
+        progress->close();
 
-        QFuture<bool> future = QtConcurrent::run([=]() {
-            return !QtCommon::Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
-                                                   progress_callback)
-                        .empty();
-        });
+        if (watcher->result()) {
+            Information(tr("Imported Successfully"), tr("Data was imported successfully."));
+        } else if (canceled) {
+            Information(tr("Import Cancelled"), tr("Import was cancelled by the user."));
+        } else {
+            Critical(tr("Import Failed"),
+                     tr("Ensure you have read permissions on the targeted directory and try "
+                        "again."));
+        }
 
-        QFutureWatcher<bool>* watcher = new QFutureWatcher<bool>(rootObject);
-
-        QObject::connect(watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-            progress->close();
-
-            // this sucks
-            if (watcher->result()) {
-                Information(tr("Imported Successfully"), tr("Data was imported successfully."));
-            } else if (progress->wasCanceled()) {
-                Information(tr("Import Cancelled"), tr("Import was cancelled by the user."));
-            } else {
-                Critical(tr("Import Failed"),
-                         tr("Ensure you have read permissions on the targeted directory and try "
-                            "again."));
-            }
-
-            progress->deleteLater();
-            watcher->deleteLater();
-            if (callback)
-                callback();
-        });
-
-        watcher->setFuture(future);
+        progress->deleteLater();
+        watcher->deleteLater();
+        if (callback)
+            callback();
     });
+
+    watcher->setFuture(future);
 }
 
 bool CheckKeys() {
@@ -569,7 +578,8 @@ void configureFilesystemProvider(const std::string& filepath) {
 
     u64 program_id = 0;
     const auto res2 = loader->ReadProgramId(program_id);
-    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA) {
+    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
+        FileSys::IsBaseApplicationTitleID(program_id)) {
         QtCommon::provider->AddEntry(FileSys::TitleType::Application,
                                      FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
                                      program_id, file);
