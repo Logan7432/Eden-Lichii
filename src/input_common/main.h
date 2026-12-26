@@ -7,6 +7,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -136,6 +137,10 @@ public:
      * information needed to identify this in the backend later.
      */
     [[nodiscard]] std::vector<Common::ParamPackage> GetInputDevices() const;
+
+    [[nodiscard]] Common::ParamPackage GetGamepadDevice(std::uint32_t instance) const;
+    [[nodiscard]] std::vector<Settings::NativeButton::Values> GetPressedGamepadButtons() const;
+    [[nodiscard]] static bool IsDispatchingGamepadInput();
 
     /// Retrieves the analog mappings for the given device.
     [[nodiscard]] AnalogMapping GetAnalogMappingForDevice(const Common::ParamPackage& device) const;

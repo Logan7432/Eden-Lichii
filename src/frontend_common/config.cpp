@@ -571,6 +571,15 @@ void Config::ReadRendererValues() {
     ReadCategory(Settings::Category::RendererFrameGen);
     ReadCategory(Settings::Category::RendererDebug);
 
+    // One-time upgrade: render_thread previously defaulted to false, leaving existing configs
+    // running GPUBack + GPURender on one thread. Enable it once unless already migrated.
+    if (!ReadBooleanSetting(std::string("render_thread_default_migrated"), false)) {
+        if ((global || !Settings::values.render_thread.UsingGlobal()) &&
+            !Settings::values.render_thread.GetValue()) {
+            Settings::values.render_thread.SetValue(true);
+        }
+    }
+
     Settings::RefreshNvidiaDlssRuntimeSettings();
 
     EndGroup();
@@ -880,6 +889,7 @@ void Config::SaveRendererValues() {
     WriteCategory(Settings::Category::RendererExtensions);
     WriteCategory(Settings::Category::RendererFrameGen);
     WriteCategory(Settings::Category::RendererDebug);
+    WriteBooleanSetting(std::string("render_thread_default_migrated"), true);
 
     EndGroup();
 }
@@ -1121,7 +1131,10 @@ void Config::ReadSettingGeneric(Settings::BasicSetting* const setting) {
 
     bool use_global = true;
     if (setting->Switchable() && !global) {
-        use_global = ReadBooleanSetting(std::string(key).append("\\use_global"), std::make_optional(true));
+        use_global = (desktop_global_only &&
+                      std::ranges::find(desktop_global_only_settings, setting->GetLabel()) !=
+                          desktop_global_only_settings.end()) ||
+                     ReadBooleanSetting(std::string(key).append("\\use_global"), std::make_optional(true));
         setting->SetGlobal(use_global);
     }
 

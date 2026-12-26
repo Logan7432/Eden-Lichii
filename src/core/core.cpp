@@ -18,6 +18,8 @@
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
+#include "common/nextendo_game_catalog.h"
+#include "common/nx2_activity.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -33,6 +35,8 @@
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
 #include "core/debugger/nx2_debug_tools.h"
+#include "core/debugger/nx2_report_text.h"
+#include "core/debugger/nx2_session_use.h"
 #include "core/device_memory.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/content_archive.h"
@@ -102,6 +106,7 @@ namespace Core {
 std::atomic<u64> g_nx2_present_count{};
 static_assert(std::atomic<u64>::is_always_lock_free);
 std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns{};
+std::atomic<void (*)(u64)> g_nx2_present_hook{};
 
 void RecordGuestPresent() {
     const u64 present = g_nx2_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -110,6 +115,10 @@ void RecordGuestPresent() {
                                .count();
     g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
         present_ns, std::memory_order_relaxed);
+    Common::Nx2Activity::NoteGuestPresent(present_ns);
+    if (const auto hook = g_nx2_present_hook.load(std::memory_order_acquire)) {
+        hook(present);
+    }
 }
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
@@ -515,6 +524,9 @@ struct System::Impl {
         const auto switch2_program_id =
             FindSwitch2Program(system, file, params.program_id, params.program_index);
         const bool switch2_program = switch2_program_id.has_value();
+        Common::Nx2Activity::BeginSession(fmt::format(
+            "Started loading {:016X}", switch2_program_id.value_or(params.program_id)));
+        Nx2Debug::NoteSettings();
         Kernel::KSystemControl::SetApplicationProgramId(switch2_program_id.value_or(0));
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
         Settings::SetAstcRecompressionOverride(std::nullopt);
@@ -623,6 +635,16 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        // Without a catalogue only a Switch 2 title is known: a Switch 1 title stays locked until
+        // the frontend's download decides.
+        if (const auto cached_catalog = Common::Nextendo::LoadCachedGameCatalog();
+            cached_catalog || (params.program_id >> 56) == 0x04) {
+            Common::Nextendo::SetGameOnlineSupported(Common::Nextendo::IsTitleSupported(
+                cached_catalog.value_or(Common::Nextendo::GameCatalog{}), params.program_id));
+        }
+#if defined(ARCHITECTURE_x86_64)
+        core_timing.RefreshInlineCntpct();
+#endif
 
         // Track launch time for frontend launches
         LaunchTimestampCache::SaveLaunchTimestamp(params.program_id);
@@ -690,6 +712,7 @@ struct System::Impl {
     }
 
     void ShutdownMainProcess() {
+        Nx2Debug::SessionUse::BeginTeardown();
         VideoCore::Nx2Debug::EndSession();
         debug_service.reset();
         SetShuttingDown(true);
@@ -719,16 +742,28 @@ struct System::Impl {
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
-        if (service_manager) {
+        const bool guest_cores_started = cpu_manager.GuestCoresStarted();
+        if (service_manager && !guest_cores_started) {
             // Services on host threads that still wait for one on the guest cores give up (after
             // a close during the boot shader load, the guest cores never started).
             service_manager->Close();
         }
         kernel.CloseServices();
+        if (guest_cores_started) {
+            // Services that are still starting wait for others on the host threads, so those give
+            // up only afterwards.
+            kernel.WaitForGuestServices();
+            if (service_manager) {
+                service_manager->Close();
+            }
+        }
         applet_manager.DropPendingProcess();
         kernel.ShutdownCores();
         // Each step done tells the frontend the teardown still moves (see
         // Common::ShutdownProgress); the GPU's (pipeline caches) reports its own steps.
+        Common::NoteShutdownProgress();
+        // A bug report still reading the game goes on with the state freed below.
+        Nx2Debug::SessionUse::WaitForAll();
         Common::NoteShutdownProgress();
         services.reset();
         service_manager.reset();
@@ -779,6 +814,7 @@ struct System::Impl {
         // The back releases its core when it stops; this covers a back that never got to.
         Common::ReleaseGpuBackCore();
         Settings::values.UpdateRescalingInfo(0);
+        Nx2Debug::SessionUse::EndTeardown();
         LOG_DEBUG(Core, "Shutdown OK");
     }
 
@@ -968,6 +1004,9 @@ SystemResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::stri
     const auto result = impl->Load(*this, emu_window, filepath, params);
     if (result != SystemResultStatus::Success) {
         impl->game_online_play.reset();
+        Common::Nx2Activity::SetPhase(Common::Nx2Activity::Phase::None);
+        Common::Nx2Activity::AddEvent(
+            fmt::format("Loading failed: result {}", static_cast<u32>(result)));
         return result;
     }
     Network::LogSelectedNetworkInterface();
@@ -1421,6 +1460,7 @@ void System::NotifyApplicationChanged(u64 program_id) {
 }
 
 void System::ApplySettings() {
+    Nx2Debug::NoteSettings();
 #if defined(ARCHITECTURE_x86_64)
     impl->core_timing.RefreshInlineCntpct();
 #endif

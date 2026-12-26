@@ -78,6 +78,10 @@ public:
     [[nodiscard]] VideoCore::DlssStatus GetDlssStatus() const override;
 #endif
 
+    [[nodiscard]] std::vector<std::string> DescribeMemory() const override {
+        return Vulkan::DescribeMemory(device);
+    }
+
     // Enhanced platform-specific initialization
     void InitializePlatformSpecific();
 

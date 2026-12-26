@@ -62,6 +62,8 @@ public:
         }
     }
 
+    [[nodiscard]] static bool DeviceSupportsRenderFollower(const Device& device);
+
     [[nodiscard]] bool RenderRecordersEnabled() const {
         return render_recorders;
     }
@@ -203,6 +205,11 @@ public:
     bool RenderPassHasStores() const {
         JoinRecorders();
         return render_pass_has_stores;
+    }
+
+    bool RenderPassUsedXfb() const {
+        JoinRecorders();
+        return render_pass_used_xfb;
     }
 
     /// A dispatch was recorded: the next render pass must see what it wrote.

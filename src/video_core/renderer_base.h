@@ -102,6 +102,11 @@ public:
         return {};
     }
 
+    /// The GPU memory in use, a line per heap group. Can wait for the allocator's lock.
+    [[nodiscard]] virtual std::vector<std::string> DescribeMemory() const {
+        return {};
+    }
+
     [[nodiscard]] const RendererDeviceInfo& GetDeviceInfo() const {
         return device_info;
     }

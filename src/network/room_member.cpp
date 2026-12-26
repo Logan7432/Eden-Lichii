@@ -221,7 +221,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         std::lock_guard lock{enet_identity_mutex};
         generation = enet_generation;
     }
-    loop_thread.emplace([&, generation](std::stop_token stoken) {
+    loop_thread.emplace([&, generation] {
         auto next_sample = std::chrono::steady_clock::now();
         auto next_log = next_sample + LinkLogInterval;
         // Receive packets while the connection is open
