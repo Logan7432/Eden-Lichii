@@ -371,7 +371,7 @@ try {
         Copy-Item -LiteralPath $source -Destination $stage
     }
     Get-ChildItem -LiteralPath $BinDir -Filter '*.dll' -File |
-        Where-Object { $_.Name -ne 'flyhigh.dll' } | ForEach-Object {
+        Where-Object { $_.Name -notin 'flyhigh.dll', 'renhdrum.dll' } | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $stage
     }
     $qtFolders = 'plugins', 'platforms', 'styles', 'imageformats', 'iconengines', 'tls', 'generic',
